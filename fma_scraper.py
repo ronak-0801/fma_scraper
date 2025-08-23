@@ -20,6 +20,7 @@ import sys
 from urllib.parse import urljoin, urlparse
 from collections import defaultdict
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 from playwright.sync_api import sync_playwright
@@ -64,13 +65,18 @@ GENRE_MAPPING = {
 TRACKS_PER_PAGE = 20
 MAX_PAGES_LIMIT = 1046  # 20,913 tracks ÷ 20 per page = ~1046 pages
 BROWSER_TIMEOUT = 30000
-REQUEST_TIMEOUT = 30
-MAX_RETRIES = 3
-DOWNLOAD_TIMEOUT = 60
-BATCH_SIZE = 3
-MIN_DELAY = 0.5  # Reduced delay for faster scraping
-MAX_DELAY = 1.5  # Reduced delay for faster scraping
-SAVE_PROGRESS_EVERY = 10  # Save more frequently
+REQUEST_TIMEOUT = 45  # Increased timeout for larger files
+MAX_RETRIES = 2  # Reduced retries for faster processing
+DOWNLOAD_TIMEOUT = 120  # Increased download timeout
+BATCH_SIZE = 5  # Increased batch size for faster processing
+MIN_DELAY = 0.1  # Significantly reduced delay for faster scraping
+MAX_DELAY = 0.3  # Significantly reduced delay for faster scraping
+SAVE_PROGRESS_EVERY = 20  # Save less frequently for better performance
+
+# Performance optimization settings
+CHUNK_SIZE = 32768  # Increased chunk size for faster downloads (32KB)
+MAX_CONCURRENT_DOWNLOADS = 3  # Allow concurrent downloads
+CONNECTION_POOL_SIZE = 10  # Larger connection pool
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
@@ -103,8 +109,19 @@ class UpdatedFMAScraper:
     """Updated FMA scraper with working downloads and proper categorization"""
     
     def __init__(self):
+        # Create optimized session with connection pooling
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
+        
+        # Configure connection pooling for better performance
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=CONNECTION_POOL_SIZE,
+            pool_maxsize=CONNECTION_POOL_SIZE,
+            max_retries=1  # Built-in retry for connection issues
+        )
+        self.session.mount('http://', adapter)
+        self.session.mount('https://', adapter)
+        
         self.running = True
         
         # Statistics tracking
@@ -132,9 +149,10 @@ class UpdatedFMAScraper:
         # Load existing data
         self.load_progress()
         
-        logger.info("🚀 Updated FMA Scraper Initialized")
+        logger.info("🚀 Updated FMA Scraper Initialized (Performance Optimized)")
         logger.info(f"📊 Target: {SEARCH_URL}")
         logger.info(f"📁 Downloads: {DOWNLOAD_DIR}")
+        logger.info(f"⚡ Performance: {MAX_CONCURRENT_DOWNLOADS} concurrent downloads, {CHUNK_SIZE/1024}KB chunks")
     
     def signal_handler(self, signum, frame):
         """Handle shutdown gracefully"""
@@ -536,16 +554,28 @@ class UpdatedFMAScraper:
                     
                     # Download with progress
                     with open(file_path, 'wb') as f:
-                        for chunk in response.iter_content(chunk_size=8192):
+                        downloaded_bytes = 0
+                        start_time = time.time()
+                        
+                        for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
                             if chunk:
                                 f.write(chunk)
+                                downloaded_bytes += len(chunk)
+                                
+                                # Progress update every 1MB
+                                if downloaded_bytes % (1024 * 1024) == 0:
+                                    elapsed = time.time() - start_time
+                                    speed = downloaded_bytes / elapsed / 1024 / 1024 if elapsed > 0 else 0
+                                    logger.info(f"   📈 Downloaded: {downloaded_bytes/1024/1024:.1f}MB ({speed:.1f}MB/s)")
                     
                     # Verify download
                     final_size = os.path.getsize(file_path)
                     if final_size < 1024:  # Less than 1KB is likely an error
                         raise Exception(f"Downloaded file too small: {final_size} bytes")
                     
-                    logger.info(f"   ✅ Download complete: {final_size/1024/1024:.2f}MB")
+                    elapsed = time.time() - start_time
+                    speed = final_size / elapsed / 1024 / 1024 if elapsed > 0 else 0
+                    logger.info(f"   ✅ Download complete: {final_size/1024/1024:.2f}MB in {elapsed:.1f}s ({speed:.1f}MB/s)")
                     
                     # Update metadata and tracking
                     self.update_metadata(track_info, track_key)
@@ -678,49 +708,41 @@ class UpdatedFMAScraper:
                     else:
                         consecutive_empty_pages = 0  # Reset counter
                     
-                    # Download ALL tracks found on the page
-                    page_downloaded = 0
-                    page_failed = 0
+                    # Download ALL tracks found on the page using concurrent downloads
+                    logger.info(f"   🚀 Starting concurrent download of {len(discovered_tracks)} tracks from page {page_num}")
                     
-                    logger.info(f"   🎵 Downloading ALL {len(discovered_tracks)} tracks from page {page_num}")
+                    # Use concurrent downloads for better performance
+                    successful_downloads, failed_downloads = self.download_tracks_concurrent(discovered_tracks)
                     
-                    for i, track in enumerate(discovered_tracks, 1):
-                        if not self.running:
-                            break
-                        
-                        logger.info(f"\n🎵 TRACK {i}/{len(discovered_tracks)} (Page {page_num})")
-                        logger.info("-" * 30)
-                        
-                        try:
-                            success = self.download_track(track)
-                            
-                            if success:
-                                page_downloaded += 1
-                            else:
-                                page_failed += 1
-                                # Log failed track immediately
-                                self.log_failed_track(track, "Download failed")
-                                
-                        except Exception as e:
-                            page_failed += 1
-                            logger.error(f"   ❌ Unexpected error downloading track: {e}")
-                            self.log_failed_track(track, f"Unexpected error: {str(e)[:100]}")
-                        
-                        # Progress update every 10 tracks
-                        if (self.stats['tracks_downloaded'] + self.stats['tracks_failed']) % 10 == 0:
-                            total_attempted = self.stats['tracks_downloaded'] + self.stats['tracks_failed']
-                            success_rate = (self.stats['tracks_downloaded'] / total_attempted * 100) if total_attempted > 0 else 0
-                            logger.info(f"🎯 PROGRESS: {self.stats['tracks_downloaded']} downloaded, {self.stats['tracks_failed']} failed ({success_rate:.1f}% success)")
-                        
-                        # Polite delay between downloads
-                        delay = random.uniform(MIN_DELAY, MAX_DELAY)
-                        time.sleep(delay)
+                    page_downloaded = successful_downloads
+                    page_failed = failed_downloads
+                    
+                    # Progress update after concurrent downloads
+                    total_attempted = self.stats['tracks_downloaded'] + self.stats['tracks_failed']
+                    success_rate = (self.stats['tracks_downloaded'] / total_attempted * 100) if total_attempted > 0 else 0
+                    logger.info(f"🎯 PROGRESS: {self.stats['tracks_downloaded']} downloaded, {self.stats['tracks_failed']} failed ({success_rate:.1f}% success)")
                     
                     # Page summary
                     logger.info(f"\n📊 PAGE {page_num} SUMMARY:")
                     logger.info(f"   • Total tracks found: {len(discovered_tracks)} tracks")
                     logger.info(f"   • Successfully downloaded: {page_downloaded} tracks")
                     logger.info(f"   • Failed downloads: {page_failed} tracks")
+                    
+                    # Adaptive delay based on success rate
+                    if page_downloaded > 0:
+                        success_rate = page_downloaded / len(discovered_tracks)
+                        if success_rate > 0.8:  # High success rate
+                            delay = random.uniform(0.05, 0.1)  # Very short delay
+                        elif success_rate > 0.5:  # Medium success rate
+                            delay = random.uniform(0.1, 0.2)  # Short delay
+                        else:  # Low success rate
+                            delay = random.uniform(0.2, 0.5)  # Longer delay
+                        
+                        logger.info(f"   ⏱️ Adaptive delay: {delay:.2f}s (success rate: {success_rate:.1%})")
+                        time.sleep(delay)
+                    else:
+                        # No successful downloads, use minimal delay
+                        time.sleep(0.05)
                     
                     self.stats['pages_processed'] += 1
                     self.last_processed_page = page_num  # Update last processed page
@@ -889,6 +911,44 @@ class UpdatedFMAScraper:
             
         except Exception as e:
             logger.error(f"❌ Error generating final report: {e}")
+
+    def download_track_concurrent(self, track_info):
+        """Download a single track with optimized performance"""
+        return self.download_track(track_info)
+    
+    def download_tracks_concurrent(self, tracks_to_download):
+        """Download multiple tracks concurrently for better performance"""
+        if not tracks_to_download:
+            return
+        
+        logger.info(f"🚀 Starting concurrent download of {len(tracks_to_download)} tracks")
+        
+        successful_downloads = 0
+        failed_downloads = 0
+        
+        # Use ThreadPoolExecutor for concurrent downloads
+        with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_DOWNLOADS) as executor:
+            # Submit all download tasks
+            future_to_track = {
+                executor.submit(self.download_track_concurrent, track): track 
+                for track in tracks_to_download
+            }
+            
+            # Process completed downloads
+            for future in as_completed(future_to_track):
+                track = future_to_track[future]
+                try:
+                    success = future.result()
+                    if success:
+                        successful_downloads += 1
+                    else:
+                        failed_downloads += 1
+                except Exception as e:
+                    logger.error(f"❌ Concurrent download failed for {track.get('title', 'Unknown')}: {e}")
+                    failed_downloads += 1
+        
+        logger.info(f"✅ Concurrent download complete: {successful_downloads} successful, {failed_downloads} failed")
+        return successful_downloads, failed_downloads
 
 def main():
     """Main entry point"""

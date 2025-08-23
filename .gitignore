@@ -206,3 +206,4 @@ __marimo__/
 /fma_metadata/
 fma_progress.json
 fma_scraper.log
+fma_failed_tracks.txt
