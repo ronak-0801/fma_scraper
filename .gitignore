@@ -201,3 +201,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+/fma_downloads/
+/fma_metadata/
+fma_progress.json
+fma_scraper.log
+fma_failed_tracks.txt
